@@ -232,6 +232,36 @@ fi
 
 # ------------------------------------------------------------ uninstall mode
 
+# Whether the system still sends lookups to the local NextDNS listener, read
+# from the file omarchy-dns writes, as nextdns-toggle reads it.
+NM_DNS_CONF=/etc/NetworkManager/conf.d/20-omarchy-dns.conf
+STUB=127.0.0.1
+on_local_listener() {
+  sudo test -e "$NM_DNS_CONF" || return 1
+  local servers
+  # A file that is there but can't be read counts as still on the listener.
+  servers=$(sudo awk -F= '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[global-dns-domain-\*\][[:space:]]*$/ { in_default = 1; next }
+    /^[[:space:]]*\[/ { in_default = 0 }
+    in_default && /^[[:space:]]*servers[[:space:]]*=/ {
+      value = $0; sub(/^[^=]*=/, "", value); print value; exit
+    }
+  ' "$NM_DNS_CONF") || return 0
+  [[ ${servers//[[:space:]]/} == "$STUB" ]]
+}
+
+refuse_uninstall() { # reason
+  bad "$1"
+  cat >&2 <<'STOPPED'
+
+Nothing was removed, and nextdns.service was left running, so lookups keep
+working through NextDNS. Pick another resolver in Omarchy's settings (or fix
+what stopped the switch), then run --uninstall again.
+STOPPED
+  exit 1
+}
+
 if [[ $MODE == uninstall ]]; then
   load_record
   if ((${#OWNED[@]} == 0)); then
@@ -239,12 +269,20 @@ if [[ $MODE == uninstall ]]; then
     echo "installed. Nothing was removed."
     exit 0
   fi
-  # Hand DNS back first. Removing the scripts while the system still points at
-  # 127.0.0.1 would leave every lookup going to a daemon nobody manages.
+  # Hand DNS back first. Removing the scripts or stopping the daemon while the
+  # system still points at 127.0.0.1 would leave DNS with nothing answering, so
+  # if the switch fails, or the system is still on the listener after it,
+  # stop here with everything installed and running.
   echo "==> Handing DNS back"
   if ours "$LIBEXEC/nextdns-toggle"; then
-    sudo "$LIBEXEC/nextdns-toggle" off && ok "switched to the fallback resolver"
+    if ! sudo "$LIBEXEC/nextdns-toggle" off; then
+      refuse_uninstall "switching to the fallback resolver failed"
+    fi
   fi
+  if on_local_listener; then
+    refuse_uninstall "DNS still points at the local NextDNS listener ($STUB)"
+  fi
+  ok "on the fallback resolver"
   if ours "$UNITDIR/blacksheep-nextdns-auto.timer"; then
     sudo systemctl disable --now blacksheep-nextdns-auto.timer 2>/dev/null && ok "policy timer stopped"
   fi

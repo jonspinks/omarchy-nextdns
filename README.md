@@ -97,7 +97,9 @@ omarchy restart shell
 ```
 
 `--uninstall` moves DNS to the fallback resolver **first**, so nothing is left
-pointed at a daemon nobody manages, then removes every file `install.sh` put in
+pointed at a daemon nobody manages. If that switch fails, or DNS still points at
+the local listener afterwards, it stops there: nothing is removed and the
+daemon keeps running, so lookups keep working. Otherwise it removes every file `install.sh` put in
 place that is still as it installed it. It leaves `/etc/nextdns.conf`, the NextDNS daemon's own unit and the
 `nextdns` package, because those are yours.
 
