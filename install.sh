@@ -232,23 +232,31 @@ fi
 
 # ------------------------------------------------------------ uninstall mode
 
-# Whether the system still sends lookups to the local NextDNS listener, read
-# from the file omarchy-dns writes, as nextdns-toggle reads it.
+# Whether the system still sends lookups to the local NextDNS listener: by the
+# file omarchy-dns writes (as nextdns-toggle reads it), or by what
+# systemd-resolved is actually using right now, globally or on any link. The
+# file can say otherwise while a link that failed to reapply still points at
+# the listener.
 NM_DNS_CONF=/etc/NetworkManager/conf.d/20-omarchy-dns.conf
 STUB=127.0.0.1
 on_local_listener() {
-  sudo test -e "$NM_DNS_CONF" || return 1
-  local servers
-  # A file that is there but can't be read counts as still on the listener.
-  servers=$(sudo awk -F= '
-    /^[[:space:]]*#/ { next }
-    /^[[:space:]]*\[global-dns-domain-\*\][[:space:]]*$/ { in_default = 1; next }
-    /^[[:space:]]*\[/ { in_default = 0 }
-    in_default && /^[[:space:]]*servers[[:space:]]*=/ {
-      value = $0; sub(/^[^=]*=/, "", value); print value; exit
-    }
-  ' "$NM_DNS_CONF") || return 0
-  [[ ${servers//[[:space:]]/} == "$STUB" ]]
+  if sudo test -e "$NM_DNS_CONF"; then
+    local servers
+    # A file that is there but can't be read counts as still on the listener.
+    servers=$(sudo awk -F= '
+      /^[[:space:]]*#/ { next }
+      /^[[:space:]]*\[global-dns-domain-\*\][[:space:]]*$/ { in_default = 1; next }
+      /^[[:space:]]*\[/ { in_default = 0 }
+      in_default && /^[[:space:]]*servers[[:space:]]*=/ {
+        value = $0; sub(/^[^=]*=/, "", value); print value; exit
+      }
+    ' "$NM_DNS_CONF") || return 0
+    [[ ${servers//[[:space:]]/} == "$STUB" ]] && return 0
+  fi
+  # Not being able to ask resolved counts as still on the listener.
+  local live
+  live=$(LC_ALL=C timeout 5 resolvectl dns 2>/dev/null) || return 0
+  grep -Eq "(^|[[:space:]])${STUB//./\\.}(#[^[:space:]]*)?([[:space:]]|$)" <<<"$live"
 }
 
 refuse_uninstall() { # reason
