@@ -216,6 +216,41 @@ apply_nextdns() {
   note ""
 }
 
+# Whether systemd-resolved is still sending anything to the local listener,
+# globally or on any link. This is the live state, not the drop-in file:
+# omarchy-dns rewrites the file and then swallows a failed
+# `nmcli device reapply`, so the file can say Cloudflare while a link still
+# hands queries to 127.0.0.1. Not being able to ask counts as still on it.
+live_on_stub() {
+  local out
+  out=$(LC_ALL=C timeout 5 resolvectl dns 2>/dev/null) || return 0
+  grep -Eq "(^|[[:space:]])${STUB//./\\.}(#[^[:space:]]*)?([[:space:]]|$)" <<<"$out"
+}
+
+# Push the active wifi/ethernet profiles to resolved again, the step omarchy-dns
+# lets fail quietly.
+reapply_links() {
+  local dev type state
+  while IFS=: read -r dev type state; do
+    [[ -n $dev && $state == connected ]] || continue
+    case "$type" in wifi | ethernet) timeout 10 nmcli device reapply "$dev" >/dev/null 2>&1 ;; esac
+  done < <(timeout 5 nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null)
+  timeout 10 nmcli general reload dns-full >/dev/null 2>&1
+  return 0
+}
+
+# Wait for the live switch to land, reapplying once if it has not. True only
+# when nothing is left pointing at the listener.
+fallback_is_live() {
+  local i
+  for ((i = 0; i < 6; i++)); do
+    live_on_stub || return 0
+    ((i == 2)) && reapply_links
+    sleep 1
+  done
+  ! live_on_stub
+}
+
 apply_fallback() { # [provider]  default: the one chosen in the panel
   local want=${1:-$(provider)}
 
@@ -223,11 +258,22 @@ apply_fallback() { # [provider]  default: the one chosen in the panel
   # leaves a window with the stub pointed at a dead port.
   if [[ $(current_state) != "$want" ]]; then
     "$OMARCHY_DNS" "$want" >/dev/null || {
-      note "omarchy-dns $want failed"
+      note "omarchy-dns $want failed — left NextDNS running"
       return 1
     }
   fi
+  # And stop it only once the switch is live. While anything still sends
+  # queries to the listener, the daemon is the only thing answering them.
+  if ! fallback_is_live; then
+    note "DNS still points at NextDNS ($STUB) after switching to $want — left NextDNS running"
+    return 1
+  fi
   systemctl is-active --quiet nextdns && systemctl stop nextdns
+  # Clear a failure this function left earlier, and only that: callers set
+  # their own note (a portal, a blocked network) before calling it.
+  case $(cat "$LAST_RESULT" 2>/dev/null) in
+    "omarchy-dns "*" failed — left NextDNS running" | "DNS still points at NextDNS"*) note "" ;;
+  esac
   return 0
 }
 
